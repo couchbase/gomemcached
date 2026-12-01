@@ -2,6 +2,7 @@
 package memcached
 
 import (
+	"bufio"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -492,15 +493,183 @@ func (c *Client) Send(req *gomemcached.MCRequest) (rv *gomemcached.MCResponse, e
 	return resp, err
 }
 
+// Responses are read through a buffer, so that a response usually takes one read rather than one
+// for the header and one for the body. A buffer is used only while every response it may hold is
+// expected: one is taken for a request, or a pipelined batch of them, and given back after the last
+// response, so nothing can be left in it for the next user of the connection.
+// A single response gets a 16 KiB buffer, and a batch 32 KiB: a larger one saves little, as a read
+// from the socket rarely returns more (and a TLS read returns at most one 16 KiB record).
+const (
+	respReaderSize     = 16 * 1024
+	bulkRespReaderSize = 32 * 1024
+)
+
+var respReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, respReaderSize)
+	},
+}
+
+var bulkRespReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, bulkRespReaderSize)
+	},
+}
+
+func getRespReader(pool *sync.Pool, r io.Reader) *bufio.Reader {
+	br := pool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putRespReader(pool *sync.Pool, br *bufio.Reader) {
+	br.Reset(nil)
+	pool.Put(br)
+}
+
+// receiveFrom reads a response from r, which is c.conn or a buffer reading from it
+func (c *Client) receiveFrom(r io.Reader) (*gomemcached.MCResponse, error) {
+	var resp *gomemcached.MCResponse
+	var err error
+
+	if atomic.LoadUint32(&c.objPoolEnabled) == datapoolInitDone {
+		resp, _, err = getResponseWithPool(r, c.hdrBuf, c.datapoolGetter, c.datapoolDone)
+	} else {
+		resp, _, err = getResponse(r, c.hdrBuf)
+	}
+	if err != nil && (resp == nil || !isNonFatalStatus(resp.Status)) {
+		c.setHealthy(false)
+	}
+	return resp, err
+}
+
+// writeAll writes requests already encoded, as Transmit does one
+func (c *Client) writeAll(buf []byte) (int, error) {
+	return c.writeBatch(buf, time.Time{})
+}
+
+// the size of the pieces a batch of requests is written in, each with its own DefaultWriteTimeout
+const writeChunkSize = 64 * 1024
+
+// writeBatch writes requests already encoded, which can be many. With a DefaultWriteTimeout, each piece of writeChunkSize
+// has that long to be written (as each request did when written one at a time), but no longer than deadline, if set;
+// without one, deadline, if set, is the write deadline, or else whatever deadline the connection has is left as it is.
+func (c *Client) writeBatch(buf []byte, deadline time.Time) (int, error) {
+	if c.conn == nil {
+		return 0, errNoConn
+	}
+	conn, isNetConn := c.conn.(net.Conn)
+	setDeadline := isNetConn && (DefaultWriteTimeout > 0 || !deadline.IsZero())
+	written := 0
+	var err error
+	for written < len(buf) && err == nil {
+		end := len(buf)
+		if DefaultWriteTimeout > 0 && end-written > writeChunkSize {
+			end = written + writeChunkSize
+		}
+		if setDeadline {
+			dl := deadline
+			if DefaultWriteTimeout > 0 {
+				if d := time.Now().Add(DefaultWriteTimeout); dl.IsZero() || d.Before(dl) {
+					dl = d
+				}
+			}
+			conn.SetWriteDeadline(dl)
+		}
+		var n int
+		n, err = c.conn.Write(buf[written:end])
+		written += n
+		if n == 0 && err == nil {
+			// a connection that takes nothing and reports nothing would be written to forever
+			err = io.ErrShortWrite
+		}
+	}
+	// back to the deadline SetDeadline set (none, unless the caller set one), so that this one doesn't affect later
+	// writes, and SetDeadline, which skips a deadline it already set, still finds it in place
+	if setDeadline {
+		conn.SetWriteDeadline(c.deadline)
+	}
+	if err != nil {
+		c.setHealthy(false)
+	}
+	return written, err
+}
+
+// sentHook calls TransmitHook for each of a batch of requests written in one write, of which written bytes were sent:
+// with the bytes of each that were sent, and the write's error for those not sent in full. The requests are all
+// written before they are reported, so the responses to them can be reported (by ReceiveHook) first.
+type sentHook struct {
+	written int
+	err     error
+}
+
+func (h *sentHook) report(req *gomemcached.MCRequest, last bool) {
+	size := req.Size()
+	sent := size
+	if h.written < size {
+		sent = h.written
+	}
+	h.written -= sent
+	var err error
+
+	// the last request gets the write's error even if all its bytes were counted as written
+	if sent < size || last {
+		err = h.err
+	}
+	TransmitHook(req, sent, err)
+}
+
+// checkDrained is called after the last expected response has been read from br. Anything still
+// buffered was sent by the server unasked, and the rest of it may still be on the connection: what
+// comes next can no longer be told apart, so the connection must not be reused.
+func (c *Client) checkDrained(br *bufio.Reader) bool {
+	if n := br.Buffered(); n > 0 {
+		logging.Errorf("%v bytes received after the last expected response", n)
+		c.setHealthy(false)
+		return false
+	}
+	return true
+}
+
+// sendOne is Send, reading the response through a buffer. Only for requests that get exactly one
+// response.
+func (c *Client) sendOne(req *gomemcached.MCRequest) (*gomemcached.MCResponse, error) {
+	err := c.Transmit(req)
+	if err != nil {
+		return nil, err
+	}
+	if c.conn == nil {
+		return nil, errNoConn
+	}
+	br := getRespReader(&respReaderPool, c.conn)
+	defer putRespReader(&respReaderPool, br)
+	resp, _, err := getResponse(br, c.hdrBuf)
+	if err == nil && resp.Opaque != req.Opaque {
+		logging.Errorf("Send: got response for opaque %v instead of response for opaque %v. req: %v -> res: %v",
+			resp.Opaque, req.Opaque, req, resp)
+		err = resp
+		resp.Status = gomemcached.EINVAL
+		c.setHealthy(false)
+		return resp, err
+	}
+	c.setHealthy(!gomemcached.IsFatal(err))
+	if _, isStatus := err.(*gomemcached.MCResponse); err == nil || isStatus {
+		// a response was read in full
+		c.checkDrained(br)
+	}
+	return resp, err
+}
+
 // Transmit send a request, but does not wait for a response.
 func (c *Client) Transmit(req *gomemcached.MCRequest) error {
 	if DefaultWriteTimeout > 0 {
 		c.conn.(net.Conn).SetWriteDeadline(time.Now().Add(DefaultWriteTimeout))
 	}
 	_, err := transmitRequest(c.conn, req)
-	// clear write deadline to avoid interference with future write operations
+	// back to the deadline SetDeadline set (none, unless the caller set one), as writeBatch does, so that this one
+	// doesn't affect later writes
 	if DefaultWriteTimeout > 0 {
-		c.conn.(net.Conn).SetWriteDeadline(time.Time{})
+		c.conn.(net.Conn).SetWriteDeadline(c.deadline)
 	}
 	if err != nil {
 		c.setHealthy(false)
@@ -540,18 +709,7 @@ func (c *Client) TransmitResponse(res *gomemcached.MCResponse) error {
 
 // Receive a response
 func (c *Client) Receive() (*gomemcached.MCResponse, error) {
-	var resp *gomemcached.MCResponse
-	var err error
-
-	if atomic.LoadUint32(&c.objPoolEnabled) == datapoolInitDone {
-		resp, _, err = getResponseWithPool(c.conn, c.hdrBuf, c.datapoolGetter, c.datapoolDone)
-	} else {
-		resp, _, err = getResponse(c.conn, c.hdrBuf)
-	}
-	if err != nil && !isNonFatalStatus(resp.Status) {
-		c.setHealthy(false)
-	}
-	return resp, err
+	return c.receiveFrom(c.conn)
 }
 
 func (c *Client) ReceiveWithDeadline(deadline time.Time) (*gomemcached.MCResponse, error) {
@@ -562,7 +720,7 @@ func (c *Client) ReceiveWithDeadline(deadline time.Time) (*gomemcached.MCRespons
 	// Clear read deadline to avoid interference with future read operations.
 	c.conn.(net.Conn).SetReadDeadline(time.Time{})
 
-	if err != nil && !isNonFatalStatus(resp.Status) {
+	if err != nil && (resp == nil || !isNonFatalStatus(resp.Status)) {
 		c.setHealthy(false)
 	}
 	return resp, err
@@ -790,7 +948,7 @@ func (c *Client) Get(vb uint16, key string, context ...*ClientContext) (*gomemca
 	if err != nil {
 		return nil, err
 	}
-	return c.Send(req)
+	return c.sendOne(req)
 }
 
 // Get the xattrs, doc value for the input key
@@ -1224,87 +1382,11 @@ func (c *Client) GetBulk(vb uint16, keys []string, rv map[string]*gomemcached.MC
 		return err
 	}
 
-	stopch := make(chan bool)
-	var wg sync.WaitGroup
-
-	defer func() {
-		close(stopch)
-		wg.Wait()
-	}()
-
 	if (math.MaxInt32 - c.opaque) < (uint32(len(keys)) + 1) {
 		c.opaque = uint32(1)
 	}
 
 	opStart := c.opaque
-
-	errch := make(chan error, 2)
-
-	wg.Add(1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logging.Infof("Recovered in f %v", r)
-			}
-			errch <- nil
-			wg.Done()
-		}()
-
-		ok := true
-		var savedErr error
-		for ok {
-
-			select {
-			case <-stopch:
-				return
-			default:
-				res, err := c.Receive()
-
-				if err != nil && IfResStatusError(res) {
-
-					// continue receiving in case of KEY_ENOENT and WOULD_THROTTLE
-					if res != nil && res.Status == gomemcached.KEY_ENOENT {
-						continue
-					} else if res != nil && res.Status == gomemcached.WOULD_THROTTLE {
-
-						// if we have bee throttled, flag that there are keys still to fetch
-						// the last throttle wins
-						savedErr = err
-						continue
-					} else {
-						c.setHealthy(false) // who knows what's left to be received
-						errch <- err
-						return
-					}
-				} else if res.Opcode == gomemcached.GET ||
-					res.Opcode == gomemcached.GET_REPLICA ||
-					res.Opcode == gomemcached.SUBDOC_GET ||
-					res.Opcode == gomemcached.SUBDOC_MULTI_LOOKUP {
-					opaque := res.Opaque - opStart
-					if opaque < 0 || opaque >= uint32(len(keys)) {
-						// Every now and then we seem to be seeing an invalid opaque
-						// value returned from the server. When this happens log the error
-						// and the calling function will retry the bulkGet. MB-15140
-						logging.Errorf(" Invalid opaque Value. Debug info : Res.opaque : %v(%v), Keys %v, Response received %v \n key list %v this key %v", res.Opaque, opaque, len(keys), res, keys, string(res.Body))
-						c.setHealthy(false) // who knows what's left to be received
-						errch <- fmt.Errorf("Out of Bounds error")
-						return
-					}
-
-					rv[keys[opaque]] = res
-				}
-
-				if res.Opcode == gomemcached.NOOP {
-					ok = false
-
-					// notify of the throttle
-					if savedErr != nil {
-						errch <- savedErr
-					}
-				}
-			}
-		}
-	}()
 
 	memcachedReqPkt := &gomemcached.MCRequest{
 		VBucket: vb,
@@ -1323,33 +1405,422 @@ func (c *Client) GetBulk(vb uint16, keys []string, rv map[string]*gomemcached.MC
 		memcachedReqPkt.Extras, memcachedReqPkt.Body = GetSubDocVal(subPaths, context)
 		memcachedReqPkt.Opcode = gomemcached.SUBDOC_MULTI_LOOKUP
 	}
-
-	for _, k := range keys { // Start of Get request
-		memcachedReqPkt.Key = []byte(k)
-		memcachedReqPkt.Opaque = c.opaque
-
-		err := c.Transmit(memcachedReqPkt)
-		if err != nil {
-			logging.Errorf("Transmit failed in GetBulkAll for key <ud>'%v'</ud>: %v", k, err)
-			return err
-		}
-		c.opaque++
-	} // End of Get request
-
-	// finally transmit a NOOP
-	err = c.Transmit(&gomemcached.MCRequest{
+	noop := &gomemcached.MCRequest{
 		Opcode:  gomemcached.NOOP,
 		VBucket: vb,
-		Opaque:  c.opaque,
-	})
-
-	if err != nil {
-		logging.Errorf(" Transmit of NOOP failed  %v", err)
-		return err
 	}
+
+	// all the requests, then a NOOP, in one write
+	// a request's size is that of one with no key, and the key's length (the key is converted once, below)
+	memcachedReqPkt.Key = nil
+	size := noop.Size() + len(keys)*memcachedReqPkt.Size()
+	for _, k := range keys {
+		size += len(k)
+	}
+	buf := make([]byte, size)
+	off := 0
+	for _, k := range keys {
+		memcachedReqPkt.Key = []byte(k)
+		memcachedReqPkt.Opaque = c.opaque
+		n := memcachedReqPkt.Size()
+		memcachedReqPkt.BytesPreallocated(buf[off : off+n])
+		off += n
+		c.opaque++
+	}
+	noop.Opaque = c.opaque
+	noop.BytesPreallocated(buf[off:])
 	c.opaque++
 
+	if c.conn == nil {
+		return errNoConn
+	}
+
+	// started only once nothing can fail before the write, so that it is always given responses to read; it sends
+	// exactly one result
+	errch := make(chan error, 1)
+	go func() {
+		var err error
+		br := getRespReader(&bulkRespReaderPool, c.conn)
+		defer func() {
+			if r := recover(); r != nil {
+				logging.Errorf("Recovered in GetBulk receive: %v", r)
+				c.setHealthy(false) // who knows what's left to be received
+				err = fmt.Errorf("GetBulk: panic receiving responses: %v", r)
+			}
+			putRespReader(&bulkRespReaderPool, br)
+
+			// with nothing reading the connection any more, the requests still being written could wait for the
+			// deadline (the server stops reading once its responses can't be sent): closing it ends the write. (A
+			// throttle is reported with the connection still in step.)
+			if err != nil && !c.isHealthy() {
+				c.Close()
+			}
+			errch <- err
+		}()
+		err = c.receiveBulk(br, keys, opStart, rv)
+	}()
+
+	written, err := c.writeAll(buf)
+	if TransmitHook != nil {
+		h := &sentHook{written: written, err: err}
+		for i, k := range keys {
+			memcachedReqPkt.Key = []byte(k)
+			memcachedReqPkt.Opaque = opStart + uint32(i)
+			h.report(memcachedReqPkt, false)
+		}
+		h.report(noop, true)
+	}
+	if err != nil {
+		// the connection is unhealthy; closing it ends the receiver's read
+		c.Close()
+		if rerr := <-errch; rerr != nil && !errors.Is(rerr, net.ErrClosed) {
+			// the receiver failed first, and closed the connection: its error is the cause
+			return rerr
+		}
+		logging.Errorf("Transmit failed in GetBulk for %v keys: %v", len(keys), err)
+		return err
+	}
+
 	return <-errch
+}
+
+// readResponse reads a response from br, leaving it to the caller to decide whether the connection is still usable: a
+// whole response with an error status leaves it in step
+func (c *Client) readResponse(br *bufio.Reader) (*gomemcached.MCResponse, error) {
+	if atomic.LoadUint32(&c.objPoolEnabled) == datapoolInitDone {
+		res, _, err := getResponseWithPool(br, c.hdrBuf, c.datapoolGetter, c.datapoolDone)
+		return res, err
+	}
+	res, _, err := getResponse(br, c.hdrBuf)
+	return res, err
+}
+
+// receiveBulk reads the responses to the requests GetBulk sent, up to the NOOP that follows them. A key answered with
+// an error status (other than not found or throttled) doesn't stop it: every response is read, so that the connection
+// stays usable, and the first such status is returned, for the caller to retry the keys not in rv.
+func (c *Client) receiveBulk(br *bufio.Reader, keys []string, opStart uint32,
+	rv map[string]*gomemcached.MCResponse) error {
+	pooled := atomic.LoadUint32(&c.objPoolEnabled) == datapoolInitDone
+
+	var savedErr, statusErr error
+	fatal := false
+	for {
+		res, err := c.readResponse(br)
+		if _, isStatus := err.(*gomemcached.MCResponse); err != nil && !isStatus {
+			// not a whole response
+			c.setHealthy(false)
+			return err
+		}
+
+		// the end of the batch, whatever its status
+		if res.Opcode == gomemcached.NOOP {
+			if res.Opaque != opStart+uint32(len(keys)) {
+				logging.Errorf("GetBulk: NOOP with opaque %v, expected %v", res.Opaque, opStart+uint32(len(keys)))
+				c.setHealthy(false)
+				return fmt.Errorf("GetBulk: unexpected NOOP opaque %v", res.Opaque)
+			}
+			c.checkDrained(br)
+			if fatal {
+				c.setHealthy(false)
+			}
+
+			// a throttle first, so that the caller waits before getting the keys again
+			if savedErr != nil {
+				return savedErr
+			}
+			return statusErr
+		}
+
+		if err != nil && IfResStatusError(res) {
+
+			// a status that leaves the connection unusable (e.g. stale authentication) is only acted on once every
+			// response has been read
+			fatal = fatal || gomemcached.IsFatal(err)
+			switch res.Status {
+			case gomemcached.KEY_ENOENT:
+			case gomemcached.WOULD_THROTTLE:
+
+				// if we have bee throttled, flag that there are keys still to fetch
+				// the last throttle wins
+				savedErr = err
+			default:
+				// e.g. not my v-bucket, or a temporary failure
+				if statusErr == nil {
+					statusErr = err
+				}
+			}
+			continue
+		} else if res.Opcode == gomemcached.GET ||
+			res.Opcode == gomemcached.GET_REPLICA ||
+			res.Opcode == gomemcached.SUBDOC_GET ||
+			res.Opcode == gomemcached.SUBDOC_MULTI_LOOKUP {
+			opaque := int64(res.Opaque) - int64(opStart)
+			if opaque < 0 || opaque >= int64(len(keys)) {
+				// Every now and then we seem to be seeing an invalid opaque
+				// value returned from the server. When this happens log the error
+				// and the calling function will retry the bulkGet. MB-15140
+				logging.Errorf(" Invalid opaque Value. Debug info : Res.opaque : %v(%v), Keys %v, Response received %v \n key list %v this key %v", res.Opaque, opaque, len(keys), res, keys, string(res.Body))
+				c.setHealthy(false) // who knows what's left to be received
+				return fmt.Errorf("Out of Bounds error")
+			}
+
+			// a caller that retries keys it already got into the same rv replaces their responses: one from the
+			// data pool goes back to it
+			if pooled {
+				if old := rv[keys[opaque]]; old != nil && old != res {
+					old.Recycle()
+				}
+			}
+			rv[keys[opaque]] = res
+		}
+	}
+}
+
+// MultiRetry is a key that GetMulti didn't get, with the response that said why (e.g. NOT_MY_VBUCKET, WOULD_THROTTLE,
+// TMPFAIL): Index is the key's position in the keys GetMulti was given. Of the NOT_MY_VBUCKET responses, only the
+// first keeps its body (the node's map, which is the same in all of them).
+type MultiRetry struct {
+	Index int
+	Res   *gomemcached.MCResponse
+}
+
+// GetMulti gets keys from the node this connection is to, each key in its own v-bucket (vbs[i] is the v-bucket of
+// keys[i]): all the requests are sent in one write, followed by a NOOP, and every response is read up to the NOOP.
+//
+// A key is put in rv when it is found (or, with subPaths, when it is found with some of its paths missing), and is
+// left out when it doesn't exist. A key answered with another status is returned in retry, with its response; the
+// connection stays usable, as every response has been read.
+//
+// With an error, only the keys in rv were answered: the others are to be got again. An error writing the requests or
+// reading the responses leaves the connection unusable (it is marked unhealthy); one found before anything is sent
+// (bad arguments or context) doesn't.
+//
+// TransmitHook is called for the requests once they have all been written, each with the bytes of it that were sent
+// (see sentHook); ReceiveHook can be called for responses before that, as they are read while the requests are written.
+//
+// Reads time out at deadline, if set, or when nothing has been received for progress, if set (the read deadline is
+// moved on before every read from the connection, that is every time the read buffer is refilled), whichever is
+// sooner. The requests are written with the same deadline, each piece of writeChunkSize with no more than
+// DefaultWriteTimeout, if set. Both deadlines are cleared on return.
+func (c *Client) GetMulti(keys []string, vbs []uint16, rv map[string]*gomemcached.MCResponse, subPaths []string,
+	deadline time.Time, progress time.Duration, context ...*ClientContext) (retry []MultiRetry, err error) {
+
+	if len(keys) != len(vbs) {
+		return nil, fmt.Errorf("GetMulti: %d keys but %d v-buckets", len(keys), len(vbs))
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if c.conn == nil {
+		return nil, errNoConn
+	}
+
+	req := &gomemcached.MCRequest{}
+	if c.replica {
+		req.Opcode = gomemcached.GET_REPLICA
+	} else {
+		req.Opcode = gomemcached.GET
+	}
+	err = c.setContext(req, context...)
+	if err != nil {
+		return nil, err
+	}
+	if len(subPaths) > 0 {
+		req.Extras, req.Body = GetSubDocVal(subPaths, context)
+		req.Opcode = gomemcached.SUBDOC_MULTI_LOOKUP
+	}
+	noop := &gomemcached.MCRequest{Opcode: gomemcached.NOOP}
+
+	if (math.MaxInt32 - c.opaque) < (uint32(len(keys)) + 1) {
+		c.opaque = uint32(1)
+	}
+	opStart := c.opaque
+
+	// all the requests, then a NOOP, in one write
+	// a request's size is that of one with no key, and the key's length (the key is converted once, below)
+	req.Key = nil
+	size := noop.Size() + len(keys)*req.Size()
+	for _, k := range keys {
+		size += len(k)
+	}
+	buf := make([]byte, size)
+	off := 0
+	for i, k := range keys {
+		req.Key = []byte(k)
+		req.VBucket = vbs[i]
+		req.Opaque = c.opaque
+		n := req.Size()
+		req.BytesPreallocated(buf[off : off+n])
+		off += n
+		c.opaque++
+	}
+	noop.Opaque = c.opaque
+	noop.BytesPreallocated(buf[off:])
+	c.opaque++
+
+	// the responses are read while the requests are written, so that neither side can be stuck with its send buffer
+	// full; the receiver sends exactly one result
+	type result struct {
+		retry []MultiRetry
+		err   error
+	}
+	// a pooled connection can have an earlier user's deadlines, long past: these are this call's (progressReader moves
+	// the read deadline on from here)
+	conn, isNetConn := c.conn.(net.Conn)
+	if isNetConn {
+		conn.SetReadDeadline(deadline)
+		conn.SetWriteDeadline(deadline) // writeBatch moves it on with DefaultWriteTimeout, if set
+
+		// both deadlines are clear when this returns: so is the one SetDeadline remembers
+		defer func() {
+			conn.SetWriteDeadline(time.Time{})
+			c.deadline = time.Time{}
+		}()
+	}
+
+	resch := make(chan result, 1)
+	go func() {
+		var res result
+		r := &progressReader{c: c, deadline: deadline, progress: progress}
+		br := getRespReader(&bulkRespReaderPool, r)
+		defer func() {
+			if p := recover(); p != nil {
+				logging.Errorf("Recovered in GetMulti receive: %v", p)
+				c.setHealthy(false)
+				res.err = fmt.Errorf("GetMulti: panic receiving responses: %v", p)
+			}
+			putRespReader(&bulkRespReaderPool, br)
+			r.done()
+
+			// with nothing reading the connection any more, the requests still being written could wait for the
+			// deadline (the server stops reading once its responses can't be sent): closing it ends the write
+			if res.err != nil {
+				c.Close()
+			}
+			resch <- res
+		}()
+		res.retry, res.err = c.receiveMulti(br, keys, req.Opcode, opStart, rv)
+	}()
+
+	written, err := c.writeBatch(buf, deadline)
+	if TransmitHook != nil {
+		h := &sentHook{written: written, err: err}
+		for i, k := range keys {
+			req.Key = []byte(k)
+			req.VBucket = vbs[i]
+			req.Opaque = opStart + uint32(i)
+			h.report(req, false)
+		}
+		h.report(noop, true)
+	}
+	if err != nil {
+		// the connection is unhealthy; closing it ends the receiver's read, which must be over before rv is the
+		// caller's again
+		c.Close()
+		res := <-resch
+		if res.err != nil && !errors.Is(res.err, net.ErrClosed) {
+			// the receiver failed first, and closed the connection: its error is the cause
+			return nil, res.err
+		}
+		logging.Errorf("Transmit failed in GetMulti for %v keys: %v", len(keys), err)
+		return nil, err
+	}
+
+	res := <-resch
+	return res.retry, res.err
+}
+
+// receiveMulti reads the responses to the requests GetMulti sent, up to the NOOP that follows them
+func (c *Client) receiveMulti(br *bufio.Reader, keys []string, opcode gomemcached.CommandCode, opStart uint32,
+	rv map[string]*gomemcached.MCResponse) ([]MultiRetry, error) {
+
+	var retry []MultiRetry
+	fatal := false
+	sawMap := false
+	for {
+		res, err := c.readResponse(br)
+		if _, isStatus := err.(*gomemcached.MCResponse); err != nil && !isStatus {
+			// not a whole response
+			c.setHealthy(false)
+			return nil, err
+		}
+
+		if res.Opcode == gomemcached.NOOP && res.Opaque == opStart+uint32(len(keys)) {
+			// every response has been read: bytes after them only cost the connection (as for Get and GetBulk)
+			c.checkDrained(br)
+
+			// a status that leaves the connection unusable (e.g. stale authentication), acted on now that every
+			// response has been read: the keys are retried, on another connection
+			if fatal {
+				c.setHealthy(false)
+			}
+			return retry, nil
+		}
+		i := int64(res.Opaque) - int64(opStart)
+		if res.Opcode != opcode || i < 0 || i >= int64(len(keys)) {
+			logging.Errorf("GetMulti: unexpected response opcode %v opaque %v, expected opcode %v opaque %v to %v",
+				res.Opcode, res.Opaque, opcode, opStart, opStart+uint32(len(keys)))
+			c.setHealthy(false)
+			return nil, fmt.Errorf("GetMulti: unexpected response opcode %v opaque %v", res.Opcode, res.Opaque)
+		}
+
+		switch {
+		case err == nil || !IfResStatusError(res):
+			// a key asked for twice replaces its first response: one from the data pool goes back to it, as in
+			// receiveBulk
+			if old := rv[keys[i]]; old != nil && old != res {
+				old.Recycle()
+			}
+			rv[keys[i]] = res
+		case res.Status == gomemcached.KEY_ENOENT:
+		default:
+			fatal = fatal || gomemcached.IsFatal(err)
+
+			// a node sends the same map with all its not my v-bucket responses (all the v-buckets are in it, and it
+			// can be large): only the first one's is kept
+			if res.Status == gomemcached.NOT_MY_VBUCKET {
+				if sawMap {
+					// a body from the data pool goes back to it: the buffer the key and extras are in too
+					res.Recycle()
+					res.FlexibleExtras, res.Extras, res.Key, res.Body = nil, nil, nil, nil
+				} else if len(res.Body) > 0 {
+					sawMap = true
+				}
+			}
+			retry = append(retry, MultiRetry{Index: int(i), Res: res})
+		}
+	}
+}
+
+// progressReader reads from the client's connection, moving the read deadline on before every read
+type progressReader struct {
+	c        *Client
+	deadline time.Time
+	progress time.Duration
+	set      bool
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	if conn, ok := r.c.conn.(net.Conn); ok && (!r.deadline.IsZero() || r.progress > 0) {
+		dl := r.deadline
+		if r.progress > 0 {
+			if next := time.Now().Add(r.progress); dl.IsZero() || next.Before(dl) {
+				dl = next
+			}
+		}
+		conn.SetReadDeadline(dl)
+		r.set = true
+	}
+	return r.c.conn.Read(p)
+}
+
+// done clears the read deadline it set, which isn't the next user's
+func (r *progressReader) done() {
+	if r.set {
+		if conn, ok := r.c.conn.(net.Conn); ok {
+			conn.SetReadDeadline(time.Time{})
+		}
+	}
 }
 
 func GetSubDocVal(subPaths []string, context []*ClientContext) (extraBuf, valueBuf []byte) {
@@ -2056,6 +2527,12 @@ func (mc *Client) UprGetFailoverLog(vb []uint16, context ...*ClientContext) (map
 func (c *Client) Hijack() MemcachedConnection {
 	c.setHealthy(false)
 	return c.conn
+}
+
+// isHealthy is IsHealthy without copying the client (IsHealthy has a value receiver), for goroutines that run while
+// another can mark the connection unhealthy
+func (c *Client) isHealthy() bool {
+	return atomic.LoadUint32(&c.healthy) == Healthy
 }
 
 func (c *Client) setHealthy(healthy bool) {
