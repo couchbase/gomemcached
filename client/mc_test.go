@@ -212,6 +212,49 @@ func TestTransmitReqWithExtMeta(t *testing.T) {
 	}
 }
 
+func TestGetSubDocValDocumentPaths(t *testing.T) {
+	extras, body := GetSubDocVal([]string{"name", "street"},
+		[]*ClientContext{{DocumentSubDocPaths: true}})
+
+	// a lookup per path, and no lookup of the whole document
+	expected := []byte{
+		byte(gomemcached.SUBDOC_GET), 0x0, // opcode, path flags
+		0x0, 0x4, // path length
+		'n', 'a', 'm', 'e',
+		byte(gomemcached.SUBDOC_GET), 0x0, // opcode, path flags
+		0x0, 0x6, // path length
+		's', 't', 'r', 'e', 'e', 't'}
+
+	if len(extras) != 0 {
+		t.Errorf("Expected no extras, got %#v", extras)
+	}
+	if !reflect.DeepEqual(body, expected) {
+		t.Fatalf("Expected:\n%#v\n  -- got -- \n%#v", expected, body)
+	}
+}
+
+func TestGetSubDocValXattrPaths(t *testing.T) {
+	extras, body := GetSubDocVal([]string{"$document.exptime", "_sync"}, nil)
+
+	// a lookup per path, then a lookup of the whole document
+	expected := []byte{
+		byte(gomemcached.SUBDOC_GET), gomemcached.SUBDOC_FLAG_XATTR, // opcode, path flags
+		0x0, 0x11, // path length
+		'$', 'd', 'o', 'c', 'u', 'm', 'e', 'n', 't', '.', 'e', 'x', 'p', 't', 'i', 'm', 'e',
+		byte(gomemcached.SUBDOC_GET), gomemcached.SUBDOC_FLAG_XATTR, // opcode, path flags
+		0x0, 0x5, // path length
+		'_', 's', 'y', 'n', 'c',
+		byte(gomemcached.GET), 0x0, // opcode, path flags
+		0x0, 0x0} // path length: none, the whole document
+
+	if !reflect.DeepEqual(extras, []byte{gomemcached.SUBDOC_FLAG_ACCESS_DELETED}) {
+		t.Errorf("Expected extras %#v, got %#v", []byte{gomemcached.SUBDOC_FLAG_ACCESS_DELETED}, extras)
+	}
+	if !reflect.DeepEqual(body, expected) {
+		t.Fatalf("Expected:\n%#v\n  -- got -- \n%#v", expected, body)
+	}
+}
+
 func BenchmarkTransmitReq(b *testing.B) {
 	bout := bytes.NewBuffer([]byte{})
 
