@@ -1291,7 +1291,13 @@ func GetSubDocVal(subPaths []string, context []*ClientContext) (extraBuf, valueB
 
 	var ops []string
 	totalBytesLen := 0
-	num := 1
+
+	// A lookup of xattr paths also gets the document body, which callers use with the xattrs: the last lookup is left
+	// zeroed, a get with an empty path. A lookup of document paths (DocumentSubDocPaths) gets only those paths.
+	num := 0
+	if flag != 0 {
+		num = 1
+	}
 
 	for _, v := range subPaths {
 		totalBytesLen = totalBytesLen + len([]byte(v))
@@ -1312,8 +1318,8 @@ func GetSubDocVal(subPaths []string, context []*ClientContext) (extraBuf, valueB
 	//opcode for subdoc get
 	op := gomemcached.SUBDOC_GET
 
-	// Calculate path total bytes
-	// There are 2 ops - get xattrs - both input and $document and get whole doc
+	// a lookup per path: opcode, path flags, path length (2 bytes), then the path; for xattr paths the
+	// trailing lookup stays zeroed, a get of the whole document
 	valIter := 0
 
 	for _, v := range ops {

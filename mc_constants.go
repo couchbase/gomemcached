@@ -206,6 +206,8 @@ const (
 	SUBDOC_PATH_NOT_FOUND             = Status(0xc0)
 	SUBDOC_INVALID_COMBO              = Status(0xcb)
 	SUBDOC_BAD_MULTI                  = Status(0xcc) // SubdocMultiPathFailure
+	SUBDOC_PATH_MISMATCH              = Status(0xc1)
+	SUBDOC_DOC_NOT_JSON               = Status(0xc6)
 	SUBDOC_SUCCESS_DELETED            = Status(0xcd)
 	SUBDOC_MULTI_PATH_FAILURE_DELETED = Status(0xd3)
 	// Not a Memcached status
@@ -417,6 +419,8 @@ func init() {
 	StatusNames[SUBDOC_PATH_NOT_FOUND] = "SUBDOC_PATH_NOT_FOUND"
 	StatusNames[SUBDOC_INVALID_COMBO] = "SUBDOC_INVALID_COMBO"
 	StatusNames[SUBDOC_BAD_MULTI] = "SUBDOC_BAD_MULTI"
+	StatusNames[SUBDOC_PATH_MISMATCH] = "SUBDOC_PATH_MISMATCH"
+	StatusNames[SUBDOC_DOC_NOT_JSON] = "SUBDOC_DOC_NOT_JSON"
 	StatusNames[DURABILITY_INVALID_LEVEL] = "DURABILITY_INVALID_LEVEL"
 	StatusNames[DURABILITY_IMPOSSIBLE] = "DURABILITY_IMPOSSIBLE"
 	StatusNames[SYNC_WRITE_IN_PROGRESS] = "SYNC_WRITE_IN_PROGRESS"
