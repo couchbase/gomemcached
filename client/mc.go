@@ -359,9 +359,11 @@ func Connect(prot, dest string) (rv *Client, err error) {
 	return Wrap(conn)
 }
 
-// Connect to a memcached server using TLS.
+// Connect to a memcached server using TLS. The connect and the TLS handshake together take no longer than
+// DefaultDialTimeout (if set): a server that accepts the connection but doesn't answer the handshake (e.g. a hung
+// memcached, whose connections the kernel still accepts) fails it then, rather than holding it forever.
 func ConnectTLS(prot, dest string, config *tls.Config) (rv *Client, err error) {
-	conn, err := tls.Dial(prot, dest, config)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: DefaultDialTimeout}, prot, dest, config)
 	if err != nil {
 		return nil, err
 	}
